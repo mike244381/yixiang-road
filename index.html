@@ -230,7 +230,7 @@ body.framed .stage{position:absolute;left:50%;top:calc(50% + 24px);width:var(--s
 .li.mine{background:#FFF1EC}
 .tagme{background:var(--coral);color:#fff;border-radius:6px;font-size:10.5px;padding:0 6px;font-family:var(--f-body);letter-spacing:0;font-weight:900}
 .tagex{background:#E8E0CF;color:var(--muted);border-radius:6px;font-size:10.5px;padding:0 6px;font-family:var(--f-body);letter-spacing:0}
-.fac{background:var(--paper);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.fac{background:var(--paper);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:12px} .fac[hidden]{display:none}
 .fr{display:grid;grid-template-columns:30px 1fr;gap:10px;align-items:center}
 .fr .badge{width:30px;height:30px}.fr .badge svg{width:18px;height:18px}
 .fr-top{display:flex;justify-content:space-between;font-size:13px;font-weight:900;gap:8px}
@@ -534,12 +534,12 @@ body.framed .stage{position:absolute;left:50%;top:calc(50% + 24px);width:var(--s
 
 /* ================= 設定區：部署時只需修改這裡 ================= */
 const CONFIG = {
-  API_URL: 'https://script.google.com/macros/library/d/1xejEb7pGQj7XxvluB5E5hr5-oPsX1RXexbgZ2JuKkiYvuWLtDuI6lq1T/2',        // 貼上 Google Apps Script 部署網址（https://script.google.com/macros/s/…/exec）；留空＝示範模式
+  API_URL: 'https://script.google.com/macros/s/AKfycbxSl4ssFdUfhOiNWkvtMsD27JG7cgdewkiZekqb4xRSwhKWkeUDTvCqf2u_T_SYGSJ_/exec',        // 貼上 Google Apps Script 部署網址（https://script.google.com/macros/s/…/exec）；留空＝示範模式
   REFRESH_SEC: 15,    // 排行榜自動更新秒數
-  SHARE_URL: 'https://mike244381.github.io/yixiang-road/',    // 分享用的正式遊戲網址（例：https://帳號.github.io/yixiang-road/）；留空＝分享目前開啟的網址
+  SHARE_URL: 'https://mike244381.github.io/yixiang-road/',      // 分享用的正式遊戲網址（例：https://帳號.github.io/yixiang-road/）；留空＝分享目前開啟的網址
 };
 /* ============================================================== */
-const VERSION = '1.0';
+const VERSION = '1.1';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1549,19 +1549,63 @@ $('#resBoardBtn').addEventListener('click', () => openBoard('result'));
 const local = {};   // 示範模式：本次瀏覽的成績
 let pending = null;
 function maskId(id){ id = String(id); return id.length <= 5 ? id : id.slice(0,3) + '*'.repeat(id.length - 5) + id.slice(-2); }
-async function api(params){
-  const url = CONFIG.API_URL + (CONFIG.API_URL.includes('?') ? '&' : '?') + new URLSearchParams(params).toString();
-  const ctrl = new AbortController(), to = setTimeout(() => ctrl.abort(), 15000);
+/* 連線方式：先用一般連線（fetch，最單純的 GET，不加任何自訂標頭或快取選項，避免 Safari 觸發跨網域預檢）；
+   若被瀏覽器擋下，自動改用備援連線（JSONP，需 Code.gs 1.1 以上），之後同一次瀏覽都走備援。 */
+const apiUrl = params => CONFIG.API_URL + (CONFIG.API_URL.includes('?') ? '&' : '?') + new URLSearchParams(params).toString();
+const isNetErr = e => !!e && e.name !== 'AbortError' && (e.name === 'TypeError' || /load failed|failed to fetch|networkerror|network connection/i.test(e.message || ''));
+function errText(e){
+  if (!e) return '連線失敗';
+  if (e.name === 'AbortError') return '連線逾時';
+  if (isNetErr(e) || e.jsonp) return '連不到排行榜伺服器';
+  return e.message || '連線失敗';
+}
+async function apiFetch(params, ms = 15000){
+  const ctrl = new AbortController(), to = setTimeout(() => ctrl.abort(), ms);
   try {
-    const r = await fetch(url, { signal:ctrl.signal, redirect:'follow', cache:'no-store' });
+    const r = await fetch(apiUrl({ ...params, _t:Date.now() }), { signal:ctrl.signal });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
+    const txt = await r.text();
+    try { return JSON.parse(txt); } catch(_){ throw new Error('伺服器回應格式不符'); }
   } finally { clearTimeout(to); }
 }
+let jsonpSeq = 0;
+function apiJsonp(params, ms = 15000){
+  return new Promise((resolve, reject) => {
+    const cb = '__yx' + Date.now().toString(36) + (jsonpSeq++);
+    const s = document.createElement('script');
+    let done = false, to = 0;
+    const fail = (msg, name) => Object.assign(new Error(msg), { jsonp:true, name: name || 'Error' });
+    const end = (fn, v) => { if (done) return; done = true; clearTimeout(to); window[cb] = function(){}; s.remove(); fn(v); };
+    to = setTimeout(() => end(reject, fail('連線逾時', 'AbortError')), ms);
+    window[cb] = d => end(resolve, d);
+    s.onerror = () => end(reject, fail('備援連線失敗'));
+    s.onload = () => setTimeout(() => end(reject, fail('伺服器尚未支援備援連線（Code.gs 需更新到 1.1）')), 0);
+    s.src = apiUrl({ ...params, callback:cb, _t:Date.now() });
+    document.head.appendChild(s);
+  });
+}
+let useJsonp = false;
+async function api(params){
+  if (useJsonp) return apiJsonp(params);
+  try { return await apiFetch(params); }
+  catch(e){
+    if (!isNetErr(e)) throw e;
+    try { const d = await apiJsonp(params); useJsonp = true; return d; }
+    catch(_){ throw e; }
+  }
+}
 const ERR_TXT = { bad_id:'員工編號格式不符（需 6～7 碼數字）', bad_score:'分數異常，未記錄', bad_faction:'陣營資料錯誤', bad_answers:'作答資料錯誤', too_fast:'上傳太頻繁，請稍候再試', busy:'排行榜忙碌中，請稍後再試' };
+function failBox(title, e){
+  const box = $('#rankBox');
+  box.className = 'rankbox err';
+  box.innerHTML = `<div>${esc(title)}：${esc(errText(e))}</div><div class="rb-btns"><button class="retry" id="retryBtn">重新上傳</button><button class="retry ghost" id="diagBtn">連線檢測</button></div>`;
+  $('#retryBtn').addEventListener('click', retrySubmit);
+  $('#diagBtn').addEventListener('click', openDiag);
+}
 async function submitScore(){
   const box = $('#rankBox');
-  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, c:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION };
+  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, c:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION,
+    k: Math.random().toString(36).slice(2, 10) + Date.now().toString(36) };   // 本局識別碼：重送時伺服器不會重複記錄
   if (!CONFIG.API_URL){
     const me = local[G.empId] || (local[G.empId] = { best:0, plays:0, f:G.faction });
     me.plays++; const isNew = G.score > me.best; if (isNew){ me.best = G.score; me.f = G.faction; }
@@ -1575,18 +1619,13 @@ async function submitScore(){
     const r = await api(payload);
     if (!r.ok) throw new Error(ERR_TXT[r.error] || r.msg || r.error || '上傳失敗');
     pending = null; renderRank(r);
-  } catch(e){
-    box.className = 'rankbox err';
-    const msg = e.name === 'AbortError' ? '連線逾時' : (e.message || '連線失敗');
-    box.innerHTML = `<div>成績上傳失敗：${esc(msg)}</div><button class="retry" id="retryBtn">重新上傳</button>`;
-    $('#retryBtn').addEventListener('click', retrySubmit);
-  }
+  } catch(e){ failBox('成績上傳失敗', e); }
 }
 async function retrySubmit(){
   if (!pending) return;
   const box = $('#rankBox'); box.className = 'rankbox'; box.textContent = '重新上傳中…';
-  try { const r = await api(pending); if (!r.ok) throw new Error(ERR_TXT[r.error] || r.error); pending = null; renderRank(r); }
-  catch(e){ box.className = 'rankbox err'; box.innerHTML = `<div>仍然失敗：${esc(e.message || '連線失敗')}，請確認網路後再試。</div><button class="retry" id="retryBtn">重新上傳</button>`; $('#retryBtn').addEventListener('click', retrySubmit); }
+  try { const r = await api(pending); if (!r.ok) throw new Error(ERR_TXT[r.error] || r.msg || r.error); pending = null; renderRank(r); }
+  catch(e){ failBox('仍然失敗', e); }
 }
 function renderRank(r){
   const box = $('#rankBox'); box.className = 'rankbox';
@@ -1629,12 +1668,15 @@ async function refreshBoard(){
   try {
     const myId = G.empId || (validEmp() ? empInput.value.trim() : '');
     const d = await api({ action:'board', id:myId, _:Date.now() });
-    if (!d.ok) throw new Error(ERR_TXT[d.error] || d.error);
+    if (!d.ok) throw new Error(ERR_TXT[d.error] || d.msg || d.error);
     live.classList.remove('off'); liveTxt.textContent = '即時更新';
     renderBoard(d);
   } catch(e){
     live.classList.add('off'); liveTxt.textContent = '連線中斷';
-    if (!$('#bdP').querySelector('.li')) $('#bdP').innerHTML = `<div class="empty">排行榜暫時連不上，請確認網路後再試。<br>${esc(e.message || '')}</div>`;
+    if (!$('#bdP').querySelector('.li')){
+      $('#bdP').innerHTML = `<div class="empty">排行榜暫時連不上（${esc(errText(e))}）。<br><button class="retry ghost" id="bdDiag">連線檢測</button></div>`;
+      $('#bdDiag').addEventListener('click', openDiag);
+    }
     $('#bdNote').textContent = `會每 ${CONFIG.REFRESH_SEC} 秒自動重試。`;
   }
 }
@@ -1653,7 +1695,127 @@ function renderBoard(d){
   $('#bdNote').textContent = d.demo ? '示範模式：尚未設定排行榜網址。標示「範例」的是示範資料，你的成績只留在這次瀏覽。' : `員工編號已遮罩顯示・每 ${CONFIG.REFRESH_SEC} 秒自動更新・上次更新 ${d.updated || ''}`;
 }
 
+/* ---------------- 連線檢測（網址後加 ?diag，或上傳失敗時按「連線檢測」） ---------------- */
+const diagCss = document.createElement('style');
+diagCss.textContent = `
+.rb-btns{display:flex;gap:8px;flex-wrap:wrap}
+.retry.ghost{border:2px solid var(--line);background:transparent;color:var(--teal-d);border-radius:999px;font-size:13px;font-weight:900;padding:3px 14px}
+.empty .retry.ghost{margin-top:10px;font-size:13.5px;padding:5px 16px;border-color:var(--teal);color:var(--teal-d)}
+#diagModal .sheet{max-height:92%}
+.dg-meta{font-size:12px;color:var(--muted);margin:-4px 0 8px;line-height:1.6}
+.dg-url{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.5;background:var(--cream);border-radius:10px;padding:8px 10px;word-break:break-all;margin:0 0 12px;color:var(--ink)}
+.dg-list{list-style:none;margin:0 0 12px;padding:0;display:flex;flex-direction:column;gap:9px}
+.dg-list li{display:grid;grid-template-columns:22px 1fr;column-gap:9px;font-size:13.5px}
+.dg-ic{grid-row:span 2;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:900;color:#fff;background:var(--sand)}
+.dg-ic.ok{background:var(--good)} .dg-ic.bad{background:var(--bad)} .dg-ic.warn{background:#D99A1E}
+.dg-ic.run{background:transparent;border:3px solid var(--sand);border-top-color:var(--teal);animation:dgspin .8s linear infinite}
+@keyframes dgspin{to{transform:rotate(360deg)}}
+.dg-t{font-weight:900;color:var(--ink);line-height:22px}
+.dg-d{font-size:12px;color:var(--muted);word-break:break-all;line-height:1.5}
+.dg-con{border-radius:12px;padding:10px 12px;font-size:13.5px;line-height:1.65;margin-bottom:12px;background:var(--cream);color:var(--ink);font-weight:700}
+.dg-con.ok{background:#E3F3EB;color:#17644A} .dg-con.bad{background:#FBE8E5;color:#9B2C22}
+.dg-btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.dg-btns .btn{height:46px;font-size:15px;letter-spacing:1px}`;
+document.head.appendChild(diagCss);
+
+const DIAG_STEPS = [['fmt','排行榜網址格式'], ['net','網路能連到 Google 伺服器'], ['api','一般連線（API 回應）'], ['board','讀取排行榜資料'], ['jsonp','備援連線']];
+const DIAG_ICON = { ok:'✓', bad:'✕', warn:'!', run:'', skip:'–' };
+let diagRunning = false, diagReport = '';
+function browserName(){
+  const u = navigator.userAgent;
+  const os = /iPhone|iPad|iPod/.test(u) ? 'iOS' : /Android/.test(u) ? 'Android' : /Mac OS X/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows' : '其他系統';
+  const br = /\bLine\//i.test(u) ? 'LINE 內建瀏覽器' : /FBAN|FBAV|Instagram/.test(u) ? 'FB/IG 內建瀏覽器' : /Teams\//.test(u) ? 'Teams 內建瀏覽器'
+    : /EdgA?\/|EdgiOS|Edg\//.test(u) ? 'Edge' : /CriOS|Chrome\//.test(u) ? 'Chrome' : /FxiOS|Firefox\//.test(u) ? 'Firefox' : /Safari\//.test(u) ? 'Safari' : '其他瀏覽器';
+  return os + '・' + br;
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('連線逾時'), { name:'AbortError' })), ms))]);
+const diagErr = e => e.name === 'AbortError' ? '連線逾時' : isNetErr(e) ? `瀏覽器拒收回應（${e.message}）` : (e.message || String(e));
+function openDiag(){
+  let m = $('#diagModal');
+  if (!m){
+    m = document.createElement('div');
+    m.className = 'modal'; m.id = 'diagModal'; m.hidden = true;
+    m.innerHTML = `<div class="sheet wrap" role="dialog" aria-labelledby="diagT">
+      <h2 id="diagT">連線檢測</h2>
+      <p class="dg-meta" id="dgMeta"></p>
+      <div class="dg-url" id="dgUrl"></div>
+      <ul class="dg-list" id="dgList"></ul>
+      <div class="dg-con" id="dgCon"></div>
+      <div class="dg-btns"><button class="btn btn-share" id="dgCopy">複製檢測結果</button><button class="btn btn-ghost" id="dgAgain">重新檢測</button></div>
+      <button class="btn btn-ghost" id="dgClose" style="margin-top:8px">關閉</button>
+      <p class="copy-msg" id="dgMsg" hidden></p></div>`;
+    $('#shareModal').parentNode.appendChild(m);
+    $('#dgClose').addEventListener('click', () => { m.hidden = true; });
+    m.addEventListener('click', e => { if (e.target === m) m.hidden = true; });
+    $('#dgAgain').addEventListener('click', runDiag);
+    $('#dgCopy').addEventListener('click', async () => {
+      const msg = $('#dgMsg'); msg.hidden = false; msg.className = 'copy-msg';
+      try { await navigator.clipboard.writeText(diagReport); msg.textContent = '已複製，可直接貼給管理者。'; }
+      catch(_){
+        const ta = document.createElement('textarea'); ta.value = diagReport; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;opacity:0';
+        document.body.appendChild(ta); ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch(_){ }
+        ta.remove(); msg.textContent = ok ? '已複製，可直接貼給管理者。' : '無法自動複製，請直接截圖這個畫面。'; if (!ok) msg.className = 'copy-msg warn';
+      }
+    });
+  }
+  m.hidden = false; m.querySelector('.sheet').scrollTop = 0;
+  runDiag();
+}
+async function runDiag(){
+  if (diagRunning) return; diagRunning = true;
+  const url = CONFIG.API_URL.trim(), R = {}, stamp = new Date().toLocaleString('zh-TW', { hour12:false });
+  const meta = `遊戲版本 ${VERSION}・${browserName()}${navigator.onLine === false ? '・裝置顯示離線' : ''}・${stamp}`;
+  const paint = () => { $('#dgList').innerHTML = DIAG_STEPS.map(([k, t]) => { const r = R[k]; return `<li><span class="dg-ic ${r.st}">${DIAG_ICON[r.st]}</span><span class="dg-t">${t}</span><span class="dg-d">${esc(r.d)}</span></li>`; }).join(''); };
+  const set = (k, st, d) => { R[k] = { st, d: d || '' }; paint(); };
+  $('#dgMeta').textContent = meta;
+  $('#dgUrl').textContent = url || '（未設定：示範模式）';
+  $('#dgCon').className = 'dg-con'; $('#dgCon').textContent = '檢測中，約需 5～20 秒…';
+  $('#dgMsg').hidden = true; $('#dgAgain').disabled = true;
+  DIAG_STEPS.forEach(([k]) => { R[k] = { st:'run', d:'' }; }); paint();
+  let netOk = false, apiOk = false, boardOk = false, boardMsg = '', jsOk = false, srvVer = '', con, cls = 'bad';
+  if (!url){
+    set('fmt', 'bad', 'index.html 的 API_URL 是空的，遊戲目前是示範模式，不會連線。');
+    ['net', 'api', 'board', 'jsonp'].forEach(k => set(k, 'skip', '未檢測'));
+    con = '尚未設定排行榜網址（示範模式）：請把 Apps Script 部署網址貼到 index.html 的 API_URL。';
+  } else {
+    if (/\/dev(\?|$)/.test(url)) set('fmt', 'bad', '這是測試用網址（結尾 /dev），只有你自己登入時能用。請改用部署畫面「網頁應用程式」的網址（結尾 /exec）。');
+    else if (!/^https:\/\/script\.google\.com\/(a\/macros\/[^/]+|macros)\/s\/[\w-]{20,}\/exec$/.test(url)) set('fmt', 'warn', '和一般部署網址格式不同（應為 https://script.google.com/macros/s/…/exec），請確認沒有多貼空白或字元。');
+    else set('fmt', 'ok', `結尾 /exec・部署 ID 共 ${url.split('/s/')[1].split('/')[0].length} 碼`);
+    try { await withTimeout(fetch(apiUrl({ _t:Date.now() }), { mode:'no-cors' }), 12000); netOk = true; set('net', 'ok', '可以連到 script.google.com'); }
+    catch(e){ set('net', 'bad', e.name === 'AbortError' ? '連線逾時' : `連不到（${e.message || e}）`); }
+    try {
+      const d = await apiFetch({}, 12000);
+      if (d && d.ok){ apiOk = true; srvVer = d.v || '1.0'; set('api', 'ok', `${d.msg || '正常'}・伺服器版本 ${srvVer}`); }
+      else set('api', 'warn', JSON.stringify(d).slice(0, 140));
+    } catch(e){ set('api', 'bad', diagErr(e)); }
+    try {
+      const d = await apiFetch({ action:'board', id:'' }, 15000);
+      if (d && d.ok){ boardOk = true; set('board', 'ok', `目前 ${fmt(d.totalPlayers)} 人上榜・累計 ${fmt(d.totalPlays)} 局`); }
+      else { boardMsg = (d && (d.msg || d.error)) || '未知錯誤'; set('board', 'bad', '伺服器回報錯誤：' + boardMsg); }
+    } catch(e){ set('board', 'bad', diagErr(e)); }
+    try {
+      const d = await apiJsonp({ action:'board', id:'' }, 15000);
+      if (d && d.ok){ jsOk = true; set('jsonp', 'ok', '可用（一般連線被擋時，遊戲會自動改走這條）'); }
+      else set('jsonp', 'bad', '伺服器回報錯誤：' + ((d && (d.msg || d.error)) || '未知錯誤'));
+    } catch(e){
+      if (srvVer === '1.0') set('jsonp', 'warn', '伺服器是 1.0 版，還沒有備援連線（把 Code.gs 更新到 1.1 即可開啟）');
+      else set('jsonp', /Code\.gs/.test(e.message) ? 'warn' : 'bad', e.message);
+    }
+
+    if (!netOk && !jsOk) con = '這台裝置目前的網路連不到 Google 伺服器，常見於公司網路或防火牆擋住 script.google.com。請改用手機行動網路（4G／5G）再試，或請資訊單位開放 script.google.com 與 script.googleusercontent.com。';
+    else if (apiOk && boardOk){ cls = 'ok'; con = '連線正常：成績可以上傳，排行榜可以使用。'; }
+    else if (boardMsg) con = `伺服器有回應，但讀取試算表時出錯：「${boardMsg}」。請到 Apps Script 執行一次 setup，並確認試算表沒有被刪除。`;
+    else if (jsOk){ cls = 'ok'; useJsonp = true; con = '一般連線被這個瀏覽器擋下，但備援連線正常：遊戲已自動改走備援，成績可以上傳。'; }
+    else con = '網路有通，但瀏覽器拒收伺服器的回應。請依序確認：① 部署的「誰可以存取」是「所有人」；② index.html 的 API 網址和部署畫面按「複製」得到的網址一字不差（注意英文 O 與數字 0、小寫 l 與大寫 I）；③ 改過設定後，有到「管理部署作業 → 編輯 → 版本：新版本 → 部署」。把 Code.gs 更新到 1.1，可以開啟備援連線。';
+  }
+  $('#dgCon').className = 'dg-con ' + cls; $('#dgCon').textContent = con;
+  diagReport = ['【意享大道 連線檢測】', meta, 'API：' + (url || '（未設定）')]
+    .concat(DIAG_STEPS.map(([k, t], i) => `${i + 1}. ${t}：${DIAG_ICON[R[k].st] || ''} ${R[k].d}`), ['結論：' + con]).join('\n');
+  $('#dgAgain').disabled = false; diagRunning = false;
+}
+
 /* ---------------- 啟動 ---------------- */
+if (/[?&#]diag\b/.test(location.search + location.hash)) openDiag();
 requestAnimationFrame(frame);
 if (DEBUG) window.__yx = { G, S, QUESTIONS, FEVENTS, CONFIG };
 })();
