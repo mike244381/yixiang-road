@@ -1604,7 +1604,7 @@ function failBox(title, e){
 }
 async function submitScore(){
   const box = $('#rankBox');
-  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, c:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION,
+  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, nc:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION,
     k: Math.random().toString(36).slice(2, 10) + Date.now().toString(36) };   // 本局識別碼：重送時伺服器不會重複記錄
   if (!CONFIG.API_URL){
     const me = local[G.empId] || (local[G.empId] = { best:0, plays:0, f:G.faction });
