@@ -539,7 +539,7 @@ const CONFIG = {
   SHARE_URL: 'https://mike244381.github.io/yixiang-road/',      // 分享用的正式遊戲網址（例：https://帳號.github.io/yixiang-road/）；留空＝分享目前開啟的網址
 };
 /* ============================================================== */
-const VERSION = '1.1';
+const VERSION = '1.3';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1549,8 +1549,11 @@ $('#resBoardBtn').addEventListener('click', () => openBoard('result'));
 const local = {};   // 示範模式：本次瀏覽的成績
 let pending = null;
 function maskId(id){ id = String(id); return id.length <= 5 ? id : id.slice(0,3) + '*'.repeat(id.length - 5) + id.slice(-2); }
-/* 連線方式：先用一般連線（fetch，最單純的 GET，不加任何自訂標頭或快取選項，避免 Safari 觸發跨網域預檢）；
-   若被瀏覽器擋下，自動改用備援連線（JSONP，需 Code.gs 1.1 以上），之後同一次瀏覽都走備援。 */
+/* 連線方式（1.3 起）：
+   主要＝以 <script> 載入（JSONP，需 Code.gs 1.1 以上）：不受瀏覽器跨網域限制，也不受部分公司網路攔截 fetch 的影響；
+   備用＝一般連線 fetch（最單純的 GET，不加自訂標頭或快取選項）。主要失敗（含逾時）才改走備用，成功的方式在這次瀏覽中沿用。
+   上傳帶本局識別碼 k，就算兩條路都送到伺服器，也不會重複記錄。
+   參數名稱不可用 c、sid（Apps Script 保留字，帶了會被 Google 直接擋下）。 */
 const apiUrl = params => CONFIG.API_URL + (CONFIG.API_URL.includes('?') ? '&' : '?') + new URLSearchParams(params).toString();
 const isNetErr = e => !!e && e.name !== 'AbortError' && (e.name === 'TypeError' || /load failed|failed to fetch|networkerror|network connection/i.test(e.message || ''));
 function errText(e){
@@ -1559,7 +1562,7 @@ function errText(e){
   if (isNetErr(e) || e.jsonp) return '連不到排行榜伺服器';
   return e.message || '連線失敗';
 }
-async function apiFetch(params, ms = 15000){
+async function apiFetch(params, ms = 10000){
   const ctrl = new AbortController(), to = setTimeout(() => ctrl.abort(), ms);
   try {
     const r = await fetch(apiUrl({ ...params, _t:Date.now() }), { signal:ctrl.signal });
@@ -1569,7 +1572,7 @@ async function apiFetch(params, ms = 15000){
   } finally { clearTimeout(to); }
 }
 let jsonpSeq = 0;
-function apiJsonp(params, ms = 15000){
+function apiJsonp(params, ms = 12000){
   return new Promise((resolve, reject) => {
     const cb = '__yx' + Date.now().toString(36) + (jsonpSeq++);
     const s = document.createElement('script');
@@ -1578,21 +1581,21 @@ function apiJsonp(params, ms = 15000){
     const end = (fn, v) => { if (done) return; done = true; clearTimeout(to); window[cb] = function(){}; s.remove(); fn(v); };
     to = setTimeout(() => end(reject, fail('連線逾時', 'AbortError')), ms);
     window[cb] = d => end(resolve, d);
-    s.onerror = () => end(reject, fail('備援連線失敗'));
-    s.onload = () => setTimeout(() => end(reject, fail('伺服器尚未支援備援連線（Code.gs 需更新到 1.1）')), 0);
+    s.onerror = () => end(reject, fail('主要連線失敗'));
+    s.onload = () => setTimeout(() => end(reject, fail('伺服器尚未支援主要連線（Code.gs 需更新到 1.1 以上）')), 0);
     s.src = apiUrl({ ...params, callback:cb, _t:Date.now() });
     document.head.appendChild(s);
   });
 }
-let useJsonp = false;
+let viaFetch = false;   // true＝這次瀏覽改走備用連線
 async function api(params){
-  if (useJsonp) return apiJsonp(params);
-  try { return await apiFetch(params); }
-  catch(e){
-    if (!isNetErr(e)) throw e;
-    try { const d = await apiJsonp(params); useJsonp = true; return d; }
-    catch(_){ throw e; }
+  const order = viaFetch ? [apiFetch, apiJsonp] : [apiJsonp, apiFetch];
+  let first = null;
+  for (const fn of order){
+    try { const d = await fn(params); viaFetch = fn === apiFetch; return d; }
+    catch(e){ if (!first) first = e; }
   }
+  throw first;
 }
 const ERR_TXT = { bad_id:'員工編號格式不符（需 6～7 碼數字）', bad_score:'分數異常，未記錄', bad_faction:'陣營資料錯誤', bad_answers:'作答資料錯誤', too_fast:'上傳太頻繁，請稍候再試', busy:'排行榜忙碌中，請稍後再試' };
 function failBox(title, e){
@@ -1604,7 +1607,7 @@ function failBox(title, e){
 }
 async function submitScore(){
   const box = $('#rankBox');
-  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, nc:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION,
+  const payload = { action:'submit', id:G.empId, f:G.faction, s:G.score, nc:G.correct, a:G.answers.join(''), mc:G.maxStreak, v:VERSION,   // 參數名稱不可用 c、sid（Apps Script 保留字）
     k: Math.random().toString(36).slice(2, 10) + Date.now().toString(36) };   // 本局識別碼：重送時伺服器不會重複記錄
   if (!CONFIG.API_URL){
     const me = local[G.empId] || (local[G.empId] = { best:0, plays:0, f:G.faction });
@@ -1718,7 +1721,8 @@ diagCss.textContent = `
 .dg-btns .btn{height:46px;font-size:15px;letter-spacing:1px}`;
 document.head.appendChild(diagCss);
 
-const DIAG_STEPS = [['fmt','排行榜網址格式'], ['net','網路能連到 Google 伺服器'], ['api','一般連線（API 回應）'], ['board','讀取排行榜資料'], ['jsonp','備援連線']];
+const UPLOAD_PROBE = { f:'moto', s:0, nc:0, a:'0'.repeat(NQ), mc:0, v:VERSION, k:'diag' };   // 和上傳成績相同的參數名稱（伺服器讀排行榜時會忽略）
+const DIAG_STEPS = [['fmt','排行榜網址格式'], ['srv','伺服器回應（主要連線）'], ['board','讀取排行榜（含上傳參數）'], ['fetch','備用連線']];
 const DIAG_ICON = { ok:'✓', bad:'✕', warn:'!', run:'', skip:'–' };
 let diagRunning = false, diagReport = '';
 function browserName(){
@@ -1769,44 +1773,38 @@ async function runDiag(){
   const set = (k, st, d) => { R[k] = { st, d: d || '' }; paint(); };
   $('#dgMeta').textContent = meta;
   $('#dgUrl').textContent = url || '（未設定：示範模式）';
-  $('#dgCon').className = 'dg-con'; $('#dgCon').textContent = '檢測中，約需 5～20 秒…';
+  $('#dgCon').className = 'dg-con'; $('#dgCon').textContent = '檢測中，約需 5～30 秒…';
   $('#dgMsg').hidden = true; $('#dgAgain').disabled = true;
   DIAG_STEPS.forEach(([k]) => { R[k] = { st:'run', d:'' }; }); paint();
-  let netOk = false, apiOk = false, boardOk = false, boardMsg = '', jsOk = false, srvVer = '', con, cls = 'bad';
+  let srvOk = false, srvVer = '', boardOk = false, boardMsg = '', fetchOk = false, jsErr = null, con, cls = 'bad';
   if (!url){
     set('fmt', 'bad', 'index.html 的 API_URL 是空的，遊戲目前是示範模式，不會連線。');
-    ['net', 'api', 'board', 'jsonp'].forEach(k => set(k, 'skip', '未檢測'));
+    ['srv', 'board', 'fetch'].forEach(k => set(k, 'skip', '未檢測'));
     con = '尚未設定排行榜網址（示範模式）：請把 Apps Script 部署網址貼到 index.html 的 API_URL。';
   } else {
     if (/\/dev(\?|$)/.test(url)) set('fmt', 'bad', '這是測試用網址（結尾 /dev），只有你自己登入時能用。請改用部署畫面「網頁應用程式」的網址（結尾 /exec）。');
     else if (!/^https:\/\/script\.google\.com\/(a\/macros\/[^/]+|macros)\/s\/[\w-]{20,}\/exec$/.test(url)) set('fmt', 'warn', '和一般部署網址格式不同（應為 https://script.google.com/macros/s/…/exec），請確認沒有多貼空白或字元。');
     else set('fmt', 'ok', `結尾 /exec・部署 ID 共 ${url.split('/s/')[1].split('/')[0].length} 碼`);
-    try { await withTimeout(fetch(apiUrl({ _t:Date.now() }), { mode:'no-cors' }), 12000); netOk = true; set('net', 'ok', '可以連到 script.google.com'); }
-    catch(e){ set('net', 'bad', e.name === 'AbortError' ? '連線逾時' : `連不到（${e.message || e}）`); }
     try {
-      const d = await apiFetch({}, 12000);
-      if (d && d.ok){ apiOk = true; srvVer = d.v || '1.0'; set('api', 'ok', `${d.msg || '正常'}・伺服器版本 ${srvVer}`); }
-      else set('api', 'warn', JSON.stringify(d).slice(0, 140));
-    } catch(e){ set('api', 'bad', diagErr(e)); }
+      const d = await apiJsonp({}, 12000);
+      if (d && d.ok){ srvOk = true; srvVer = d.v || '1.1'; set('srv', 'ok', `${d.msg || '正常'}・伺服器版本 ${srvVer}`); }
+      else set('srv', 'warn', JSON.stringify(d).slice(0, 140));
+    } catch(e){ jsErr = e; set('srv', 'bad', diagErr(e)); }
     try {
-      const d = await apiFetch({ action:'board', id:'' }, 15000);
+      const d = await apiJsonp({ action:'board', id:'', ...UPLOAD_PROBE }, 12000);
       if (d && d.ok){ boardOk = true; set('board', 'ok', `目前 ${fmt(d.totalPlayers)} 人上榜・累計 ${fmt(d.totalPlays)} 局`); }
       else { boardMsg = (d && (d.msg || d.error)) || '未知錯誤'; set('board', 'bad', '伺服器回報錯誤：' + boardMsg); }
-    } catch(e){ set('board', 'bad', diagErr(e)); }
+    } catch(e){ jsErr = jsErr || e; set('board', 'bad', diagErr(e)); }
     try {
-      const d = await apiJsonp({ action:'board', id:'' }, 15000);
-      if (d && d.ok){ jsOk = true; set('jsonp', 'ok', '可用（一般連線被擋時，遊戲會自動改走這條）'); }
-      else set('jsonp', 'bad', '伺服器回報錯誤：' + ((d && (d.msg || d.error)) || '未知錯誤'));
-    } catch(e){
-      if (srvVer === '1.0') set('jsonp', 'warn', '伺服器是 1.0 版，還沒有備援連線（把 Code.gs 更新到 1.1 即可開啟）');
-      else set('jsonp', /Code\.gs/.test(e.message) ? 'warn' : 'bad', e.message);
-    }
+      const d = await apiFetch({ action:'board', id:'', ...UPLOAD_PROBE }, 10000);
+      if (d && d.ok){ fetchOk = true; set('fetch', 'ok', '可用（主要連線失敗時，遊戲會自動改走這條）'); }
+      else { const m = (d && (d.msg || d.error)) || '未知錯誤'; if (!boardMsg) boardMsg = m; set('fetch', 'bad', '伺服器回報錯誤：' + m); }
+    } catch(e){ set('fetch', boardOk ? 'warn' : 'bad', diagErr(e) + (boardOk ? '・不影響使用' : '')); }
 
-    if (!netOk && !jsOk) con = '這台裝置目前的網路連不到 Google 伺服器，常見於公司網路或防火牆擋住 script.google.com。請改用手機行動網路（4G／5G）再試，或請資訊單位開放 script.google.com 與 script.googleusercontent.com。';
-    else if (apiOk && boardOk){ cls = 'ok'; con = '連線正常：成績可以上傳，排行榜可以使用。'; }
+    if (boardOk){ cls = 'ok'; viaFetch = false; con = '連線正常：成績可以上傳，排行榜可以使用。' + (fetchOk ? '' : '（這台裝置的網路擋住了備用連線，但遊戲走主要連線，不受影響。）'); }
     else if (boardMsg) con = `伺服器有回應，但讀取試算表時出錯：「${boardMsg}」。請到 Apps Script 執行一次 setup，並確認試算表沒有被刪除。`;
-    else if (jsOk){ cls = 'ok'; useJsonp = true; con = '一般連線被這個瀏覽器擋下，但備援連線正常：遊戲已自動改走備援，成績可以上傳。'; }
-    else con = '網路有通，但瀏覽器拒收伺服器的回應。請依序確認：① 部署的「誰可以存取」是「所有人」；② index.html 的 API 網址和部署畫面按「複製」得到的網址一字不差（注意英文 O 與數字 0、小寫 l 與大寫 I）；③ 改過設定後，有到「管理部署作業 → 編輯 → 版本：新版本 → 部署」。把 Code.gs 更新到 1.1，可以開啟備援連線。';
+    else if (fetchOk){ cls = 'ok'; viaFetch = true; con = '主要連線被擋，但備用連線正常：遊戲已自動改走備用連線，成績可以上傳。' + (jsErr && /Code\.gs/.test(jsErr.message) ? '（把 Code.gs 更新到 1.1 以上即可開啟主要連線。）' : ''); }
+    else con = '連不到排行榜伺服器。請依序確認：① 改用手機行動網路（4G／5G）開同一個網址，如果手機可以、這台電腦不行，表示這裡的網路擋住了 Google，請資訊單位開放 script.google.com 與 script.googleusercontent.com；② 部署的「誰可以存取」是「所有人」；③ index.html 的 API 網址和部署畫面按「複製」得到的網址一字不差（注意英文 O 與數字 0、小寫 l 與大寫 I）；④ 改過設定後，有到「管理部署作業 → 編輯 → 版本：新版本 → 部署」。';
   }
   $('#dgCon').className = 'dg-con ' + cls; $('#dgCon').textContent = con;
   diagReport = ['【意享大道 連線檢測】', meta, 'API：' + (url || '（未設定）')]
